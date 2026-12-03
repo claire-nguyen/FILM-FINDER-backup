@@ -1,19 +1,10 @@
 // 1. SETTINGS
-const API_BASE = "https://thebigfilmdatabase.merinorus.com";
+// Film data is loaded from the local static file instead of an external database API.
+const FILM_DATABASE_FILE = "films.json";
+const SAMPLE_PHOTOS_FILE = "sample-photos.json";
 
-// The film API does not allow other websites to read it (no CORS), so we try a direct
-// request and two public proxies. The route that worked last is tried first.
-const PROXIES = [
-    "",
-    "https://api.allorigins.win/raw?url=",
-    "https://api.codetabs.com/v1/proxy?quest="
-];
-
-// Every film request must finish (or give up) within this many milliseconds
-const LOAD_LIMIT_MS = 4500;
-
-//SEARCH API
-const SERPER_API_KEY = "";
+// Weather is still retrieved from Open-Meteo, so keep a short timeout for that request.
+const WEATHER_TIMEOUT_MS = 3000;
 
 // ADD MORE FILM PICTURES INSTRUCTION
 // 1. Put your pictures in the "images" folder (next to index.html).
@@ -72,66 +63,48 @@ async function fetchWithTimeout(url, milliseconds) {
 
 // Request JSON from any API (weather, photos)
 async function fetchJson(url) {
-    const response = await fetchWithTimeout(url, 3000);
+    const response = await fetchWithTimeout(url, WEATHER_TIMEOUT_MS);
     if (!response.ok) {
         throw new Error(`Request failed with status ${response.status}`);
     }
     return await response.json();
 }
 
-// Request JSON from the film database. Answers are saved in sessionStorage so the
-// same request is instant the second time (the API allows 30 requests per 30 seconds).
-async function fetchApi(path, useCache, deadline) {
-    const cacheName = `api:${path}`;
-    if (useCache) {
-        const cached = sessionStorage.getItem(cacheName);
-        if (cached !== null) {
-            return JSON.parse(cached);
-        }
+// ----- Local film database -----
+
+let filmDatabaseCache = null;
+let filmDatabasePromise = null;
+
+// Load the static JSON file once and reuse it during this page session.
+async function loadFilmDatabase() {
+    if (filmDatabaseCache !== null) {
+        return filmDatabaseCache;
+    }
+    if (filmDatabasePromise !== null) {
+        return filmDatabasePromise;
     }
 
-    const stopAt = deadline || Date.now() + LOAD_LIMIT_MS;
-    const url = API_BASE + path;
-    const firstRoute = Number(sessionStorage.getItem("bestRoute") || 0);
-    let lastError = new Error("no time left");
-
-    // Try the route that worked last first, then the others
-    for (let i = 0; i < PROXIES.length; i++) {
-        const routeNumber = (firstRoute + i) % PROXIES.length;
-        const proxy = PROXIES[routeNumber];
-        const timeLeft = stopAt - Date.now();
-        if (timeLeft < 500) {
-            break;
+    filmDatabasePromise = (async () => {
+        const response = await fetchWithTimeout(FILM_DATABASE_FILE, 10000);
+        if (!response.ok) {
+            throw new Error(`Could not load ${FILM_DATABASE_FILE} (status ${response.status})`);
         }
 
-        const fullUrl = proxy === "" ? url : proxy + encodeURIComponent(url);
-        try {
-            const response = await fetchWithTimeout(fullUrl, Math.min(2500, timeLeft));
-            if (response.status === 429) {
-                throw new Error("too many requests, please wait 30 seconds");
-            }
-            if (!response.ok) {
-                throw new Error(`status ${response.status}`);
-            }
-            const data = await response.json();
-            if (data.data === undefined) {
-                throw new Error("unexpected answer");
-            }
-
-            sessionStorage.setItem("bestRoute", String(routeNumber));
-            if (useCache) {
-                try {
-                    sessionStorage.setItem(cacheName, JSON.stringify(data));
-                } catch (error) {
-                    // storage full: skip caching
-                }
-            }
-            return data;
-        } catch (error) {
-            lastError = error;     // try the next route
+        const records = await response.json();
+        if (!Array.isArray(records)) {
+            throw new Error("films.json must contain an array of film records");
         }
+
+        filmDatabaseCache = records.map(normalizeFilm);
+        return filmDatabaseCache;
+    })();
+
+    try {
+        return await filmDatabasePromise;
+    } catch (error) {
+        filmDatabasePromise = null;
+        throw error;
     }
-    throw new Error(`the film database did not answer in time (${lastError.message})`);
 }
 
 // ----- 3b. Loading animation: a film strip rolls out of a canister -----
@@ -186,7 +159,7 @@ function startLoader(container) {
 
 // ----- 3c. Film data -----
 
-// Turn one film from the API into a simple object we control
+// Turn one CSV-derived JSON record into a simple object the website can use
 function normalizeFilm(raw) {
     return {
         id: raw.url_name,
@@ -205,6 +178,47 @@ function normalizeFilm(raw) {
     };
 }
 
+// Search the local dataset using the same three search modes as the homepage.
+function searchLocalFilms(database, type, text) {
+    const query = text.trim().toLowerCase();
+
+    if (type === "manufacturer") {
+        return database.filter((film) =>
+            film.manufacturer.toLowerCase().includes(query) ||
+            film.name.toLowerCase().includes(query)
+        );
+    }
+
+    if (type === "dx") {
+        const digits = text.replace(/\D/g, "");
+
+        if (/^\d{1,3}\s*-\s*\d{1,2}$/.test(text)) {
+            const target = text.replace(/\s/g, "").split("-")
+                .map((part) => String(parseInt(part, 10))).join("-");
+            return database.filter((film) => getDxNumber(film.dxExtract) === target);
+        }
+
+        if (digits.length === 6) {
+            return database.filter((film) =>
+                film.dxFull.replace(/\D/g, "").padStart(6, "0") === digits
+            );
+        }
+
+        if (digits.length === 4) {
+            return database.filter((film) =>
+                film.dxExtract.replace(/\D/g, "").padStart(4, "0") === digits
+            );
+        }
+
+        return [];
+    }
+
+    return database.filter((film) =>
+        film.name.toLowerCase().includes(query) ||
+        film.info.toLowerCase().includes(query)
+    );
+}
+
 // DX extract 1533 -> DX number "95-13" (same rule as the database)
 function getDxNumber(dxExtract) {
     const number = parseInt(dxExtract, 10);
@@ -214,7 +228,7 @@ function getDxNumber(dxExtract) {
     return `${Math.floor(number / 16)}-${number % 16}`;
 }
 
-// The database uses 0 = discontinued, 1 = unknown, 2 or 3 = on the market
+// CSV availability values: 0 = discontinued, 1 = unknown, 2 or 3 = on the market
 function isAvailable(film) {
     return film.availability >= 2;
 }
@@ -591,26 +605,14 @@ function initHomePage() {
         const stopLoader = startLoader(loaderSlot);
 
         try {
-            const deadline = Date.now() + LOAD_LIMIT_MS;
+            const database = await loadFilmDatabase();
             const seen = getSeenList();
-            const pool = [];      // films on the market, not seen yet
-            let fitting = [];     // the ones that also fit the weather
 
-            // Ask for random films (at most 2 times) until one fits the weather
-            for (let attempt = 0; attempt < 2 && fitting.length === 0; attempt++) {
-                if (Date.now() > deadline - 800) {
-                    break;
-                }
-                const data = await fetchApi("/api/random?limit=101", false, deadline);
-                for (const raw of data.data) {
-                    const film = normalizeFilm(raw);
-                    const isNew = !seen.includes(film.id) && !pool.some((item) => item.id === film.id);
-                    if (isAvailable(film) && isNew) {          // available films only
-                        pool.push(film);
-                    }
-                }
-                fitting = pool.filter(fitsWeather);
-            }
+            // Use every available film that has not been recommended before.
+            const pool = database.filter((film) =>
+                isAvailable(film) && !seen.includes(film.id)
+            );
+            const fitting = pool.filter(fitsWeather);
 
             if (pool.length === 0) {
                 showMessage("No new film on the market found. Press the button again.", true);
@@ -723,27 +725,15 @@ function initResultsPage() {
 
     // ----- Search and list -----
 
-    // Build the API address for the chosen search type
-    function buildSearchPath(type, text) {
-        const encoded = encodeURIComponent(text);
+    // Validate the search format before searching the local JSON database.
+    function isValidSearch(type, text) {
+        if (type !== "dx") {
+            return text.trim() !== "";
+        }
 
-        if (type === "manufacturer") {
-            return `/api/search?manufacturer=${encoded}&limit=100`;
-        }
-        if (type === "dx") {
-            const digits = text.replace(/\D/g, "");
-            if (/^\d{1,3}\s*-\s*\d{1,2}$/.test(text)) {
-                return `/api/search?dx_number=${encoded}&limit=100`;
-            }
-            if (digits.length === 6) {
-                return `/api/search?dx_full=${digits}&limit=100`;
-            }
-            if (digits.length === 4) {
-                return `/api/search?dx_extract=${digits}&limit=100`;
-            }
-            return "";
-        }
-        return `/api/search?name=${encoded}&limit=100`;
+        const digits = text.replace(/\D/g, "");
+        const isDxNumber = /^\d{1,3}\s*-\s*\d{1,2}$/.test(text);
+        return isDxNumber || digits.length === 4 || digits.length === 6;
     }
 
     // Write one "Label: value" line (skipped when there is no value)
@@ -802,9 +792,8 @@ function initResultsPage() {
     }
 
     async function showListPage() {
-        const path = buildSearchPath(searchType, searchText);
-        if (searchText === "" || path === "") {
-            showError("Nothing to search. Go back and type a film name, a manufacturer or a DX code.");
+        if (searchText === "" || !isValidSearch(searchType, searchText)) {
+            showError("Nothing to search. Go back and type a film name, a manufacturer or a valid DX code.");
             return;
         }
 
@@ -813,18 +802,21 @@ function initResultsPage() {
         const stopLoader = startLoader(loaderSlot);
 
         try {
-            const data = await fetchApi(path, true);
-            const allFilms = data.data.map(normalizeFilm);
+            const database = await loadFilmDatabase();
+            const matchingFilms = searchLocalFilms(database, searchType, searchText);
 
             // The search itself found nothing -> back to the home page with an error
-            if (allFilms.length === 0) {
+            if (matchingFilms.length === 0) {
                 sessionStorage.setItem("searchError", `No results found for “${searchText}”. Try one or two words only.`);
                 sessionStorage.setItem("lastQuery", JSON.stringify({ type: searchType, text: searchText }));
                 goTo("index.html");
                 return;
             }
 
-            const films = allFilms.filter((film) => matchesAvailability(film) && matchesType(film));
+            const filteredFilms = matchingFilms.filter((film) =>
+                matchesAvailability(film) && matchesType(film)
+            );
+            const films = filteredFilms.slice(0, 100);
 
             let label = `“${searchText}”`;
             if (searchType === "dx") {
@@ -834,7 +826,10 @@ function initResultsPage() {
             }
 
             document.getElementById("result-title").textContent = `Results for ${label}.`;
-            document.getElementById("result-count").textContent = `Found ${films.length} matching results. Click a film to see details.`;
+            const countText = filteredFilms.length > 100
+                ? `Showing the first 100 of ${filteredFilms.length} matching results.`
+                : `Found ${films.length} matching results.`;
+            document.getElementById("result-count").textContent = `${countText} Click a film to see details.`;
 
             renderFilmList(films);
             if (films.length === 0) {
@@ -895,7 +890,7 @@ function initResultsPage() {
         if (photos.length === 0) {
             carousel.classList.add("hidden");
             slideCount.textContent = "";
-            galleryNote.textContent = "No images for reference";
+            galleryNote.textContent = "No local sample photos have been added for this film yet.";
             return;
         }
 
@@ -938,70 +933,36 @@ function initResultsPage() {
         moveToPhoto(photoIndex);
     }
 
-    async function searchGooglePhotos(film) {
-        const query = encodeURIComponent(`${film.name} film`);
-
-        let data = await fetchJson(`${base}&siteSearch=lomography.com&siteSearchFilter=i`);
-        if (!data.items || data.items.length === 0) {
-            data = await fetchJson(base);
-        }
-
-        return (data.items || []).map((item) => ({
-            url: item.link,
-            backup: item.image ? item.image.thumbnailLink : "",
-            source: item.displayLink,
-            sourceUrl: item.image ? item.image.contextLink : item.link
-        }));
-    }
-
-    // Photos from Wikimedia Commons (no key needed)
-    async function searchCommonsPhotos(film) {
-        const query = encodeURIComponent(film.name);
-        const url = "https://commons.wikimedia.org/w/api.php?action=query&generator=search" +
-            `&gsrsearch=${query}&gsrnamespace=6&gsrlimit=8&prop=imageinfo` +
-            "&iiprop=url&iiurlwidth=800&format=json&origin=*";
-        const data = await fetchJson(url);
-        const pages = data.query ? Object.values(data.query.pages) : [];
-        const found = [];
-
-        for (const page of pages) {
-            const info = page.imageinfo ? page.imageinfo[0] : null;
-            if (info && /\.(jpe?g|png)$/i.test(page.title)) {
-                found.push({ url: info.thumburl, backup: "", source: "Wikimedia Commons", sourceUrl: info.descriptionurl });
-            }
-        }
-        return found;
-    }
+    // Local sample-photo manifest is a JSON object keyed by film ID.
+    // Example: { "kodak-portra-400-new": ["sample-photos/kodak-portra-400-new/01.jpg"] }
+    let samplePhotoManifestPromise = null;
 
     async function loadPhotos(film) {
-        const cacheName = `photos:${film.id}`;
-        const cached = localStorage.getItem(cacheName);
-        if (cached !== null) {
-            photos = JSON.parse(cached);
-            renderPhotos();
-            return;
+        try {
+            if (samplePhotoManifestPromise === null) {
+                samplePhotoManifestPromise = fetch(SAMPLE_PHOTOS_FILE).then((response) => {
+                    if (!response.ok) {
+                        throw new Error(`Could not load ${SAMPLE_PHOTOS_FILE}`);
+                    }
+                    return response.json();
+                });
+            }
+
+            const manifest = await samplePhotoManifestPromise;
+            const paths = Array.isArray(manifest[film.id]) ? manifest[film.id] : [];
+
+            photos = paths.map((path) => ({
+                url: path,
+                backup: "",
+                source: "Local sample collection",
+                sourceUrl: path
+            }));
+        } catch (error) {
+            photos = [];
+            galleryNote.textContent = "Could not load the local sample-photo list.";
         }
 
-        let found = [];
-        if (GOOGLE_API_KEY !== "" && GOOGLE_CX !== "") {
-            try {
-                found = await searchGooglePhotos(film);
-            } catch (error) {
-                found = [];
-            }
-        }
-        if (found.length === 0) {
-            try {
-                found = await searchCommonsPhotos(film);
-            } catch (error) {
-                found = [];
-            }
-        }
-
-        if (found.length > 0) {
-            localStorage.setItem(cacheName, JSON.stringify(found));     // saves Google's daily quota
-        }
-        photos = found;
+        photoIndex = 0;
         renderPhotos();
     }
 
@@ -1028,8 +989,8 @@ function initResultsPage() {
         // The Back link goes back to the last search (it keeps the filters)
         const lastSearch = sessionStorage.getItem("lastSearch");
         if (lastSearch !== null) {
-            backLink.href = `index.html`;
-            backLink.textContent = "< Back to Homepage";
+            backLink.href = `results.html${lastSearch}`;
+            backLink.textContent = "< Back to results";
         }
 
         // Note from the "Roll the canister!" button
@@ -1082,13 +1043,18 @@ function initResultsPage() {
             }
         }
 
-        // Otherwise ask the API
+        // Otherwise find the film in the local JSON database.
         const stopLoader = startLoader(loaderSlot);
         try {
-            const data = await fetchApi(`/api/film/${encodeURIComponent(filmId)}`, true);
-            renderDetail(normalizeFilm(data.data));
+            const database = await loadFilmDatabase();
+            const film = database.find((item) => item.id === filmId);
+
+            if (!film) {
+                throw new Error("Film ID was not found in films.json");
+            }
+            renderDetail(film);
         } catch (error) {
-            showError("Could not load this film. Go back and search again.");
+            showError(`Could not load this film: ${error.message}`);
         } finally {
             stopLoader();
         }
